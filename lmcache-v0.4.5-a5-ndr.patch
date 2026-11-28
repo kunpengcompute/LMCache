@@ -1,0 +1,386 @@
+diff --git a/docs/design/v1/storage_backend/connector/mooncake_ndr.md b/docs/design/v1/storage_backend/connector/mooncake_ndr.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..67ef4e7aebb4f415c96be03d0ec7d6e5599c4e6a
+--- /dev/null
++++ b/docs/design/v1/storage_backend/connector/mooncake_ndr.md
+@@ -0,0 +1,28 @@
++# Mooncake direct retrieval extension
++
++The Ascend integration can enable `extra_config.mooncake_ndr_read` for raw,
++full-chunk NoF SSD reads into final vLLM paged HBM. The default is disabled.
++The deployment and layout design is documented in the paired LMCache-Ascend
++repository at `docs/mooncake_ndr_read.md`.
++
++`LMCacheEngine.retrieve_direct(location, blocks, **kwargs)` returns `None` for
++the existing MemoryObj path, or a byte count per chunk, with zero indicating a
++miss. Implementations must drain every submitted DMA before returning. Direct
++chunks update the same prefix mask as CPU chunks and are excluded from the
++subsequent `batched_to_gpu` call. Any failure truncates the successful prefix.
++
++`MooncakestoreConnector.register_direct_buffers()` registers allocation base
++addresses and byte lengths. The serving engine retains tensor ownership until
++after connector shutdown. `batched_get_direct()` validates complete chunk size
++and registered address coverage, then calls the synchronous Mooncake scatter
++API. Its results are bytes read, not success booleans or zero-success statuses.
++
++NDR mode requires the parameter-direct + NoF build and route configuration,
++naive serialization and `save_chunk_meta=false`. It explicitly requests zero
++memory replicas and one NoF replica for writes. CPU writes still run on the
++executor, with extra MemoryObj references held by that executor until native
++I/O finishes; no Python timeout releases a source prematurely. Connector close
++serializes with native reads and these writes before unregistering buffers.
++
++No runtime tests or documentation builds were run for this change, as requested
++for the hardware-free implementation task.
+diff --git a/lmcache/v1/cache_engine.py b/lmcache/v1/cache_engine.py
+index 5e90100a326f28cf8594ee9204bae1f914b939a1..9ac9630f76a7a21203d21b32569476931475c139 100644
+--- a/lmcache/v1/cache_engine.py
++++ b/lmcache/v1/cache_engine.py
+@@ -1611,6 +1611,21 @@ class LMCacheEngine:
+ 
+         return chunks, tot_kv_size
+ 
++    def retrieve_direct(
++        self,
++        location: str,
++        blocks: List[Tuple[CacheEngineKey, int, int]],
++        **kwargs: Any,
++    ) -> Optional[List[int]]:
++        """Optionally load blocks straight into serving-engine KV pages.
++
++        Return None to use the normal MemoryObj path, or one byte count per
++        block (zero means miss). Implementations must finish ALL DMA, including
++        failed transfers, before returning: the caller may immediately reuse
++        pages on failure. Successful blocks need no MemoryObj or to_gpu call.
++        """
++        return None
++
+     def _process_tokens_internal(
+         self,
+         tokens,
+@@ -1657,7 +1672,30 @@ class LMCacheEngine:
+             block_mapping = self.storage_manager.get_block_mapping(chunk_infos)
+ 
+         last_failed_block_start = None
++        direct_chunks: List[Tuple[int, int, int]] = []
+         for location, blocks in block_mapping.items():
++            try:
++                direct_sizes = self.retrieve_direct(location, blocks, **kwargs)
++                if direct_sizes is not None and len(direct_sizes) != len(blocks):
++                    raise ValueError("Direct retrieve returned an invalid result count")
++            except BaseException:
++                # Earlier CPU locations may already have returned owned refs.
++                # No caller receives these chunks when the direct path raises.
++                for _, memory_obj, _, _ in reordered_chunks:
++                    memory_obj.ref_count_down()
++                raise
++            if direct_sizes is not None:
++                for (_, start, end), size in zip(blocks, direct_sizes, strict=True):
++                    if size <= 0:
++                        if (
++                            last_failed_block_start is None
++                            or start < last_failed_block_start
++                        ):
++                            last_failed_block_start = start
++                    else:
++                        ret_mask[start:end] = True
++                        direct_chunks.append((start, end, size))
++                continue
+             keys = [key for key, _, _ in blocks]
+             memory_objs = self.storage_manager.batched_get(
+                 keys=keys,
+@@ -1717,6 +1755,11 @@ class LMCacheEngine:
+                     else:
+                         memory_obj.ref_count_down()
+             reordered_chunks = kept_chunks
++        tot_kv_size += sum(
++            size
++            for _, end, size in direct_chunks
++            if last_failed_block_start is None or end <= last_failed_block_start
++        )
+         return reordered_chunks, tot_kv_size
+ 
+     def _broadcast_or_receive_memory_objs(
+diff --git a/lmcache/v1/memory_management.py b/lmcache/v1/memory_management.py
+index 91f8b8b4204341e3d444cc13f7ed648d8a975d77..ff4c86334008e637067972214f4d677072e6dab8 100644
+--- a/lmcache/v1/memory_management.py
++++ b/lmcache/v1/memory_management.py
+@@ -1072,7 +1072,7 @@ class AddressManager:
+             if block.size >= aligned_size:
+                 break
+         else:
+-            logger.warning(
++            logger.debug(
+                 "Failed to allocate memory block of size %d "
+                 "because no memory is available",
+                 size,
+diff --git a/lmcache/v1/storage_backend/connector/mooncakestore_connector.py b/lmcache/v1/storage_backend/connector/mooncakestore_connector.py
+index 2f78c9b53a60a9a7dfbfcf4f360586e44af5dfec..87e75cbb423eaa84c6a35f66f9cc32e53210af6f 100644
+--- a/lmcache/v1/storage_backend/connector/mooncakestore_connector.py
++++ b/lmcache/v1/storage_backend/connector/mooncakestore_connector.py
+@@ -1,9 +1,11 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # Standard
++from bisect import bisect_right
+ from typing import Any, Dict, List, Optional, no_type_check
+ import asyncio
+ import json
+ import os
++import threading
+ 
+ # Third Party
+ import torch
+@@ -128,6 +130,7 @@ _LMCACHE_ONLY_KEYS = {
+     "mooncake_transfer_timeout",
+     "mooncake_storage_root_dir",
+     "mooncake_prefer_local_alloc",
++    "mooncake_ndr_read",
+ }
+ 
+ # Legacy keys that are forwarded without prefix (for compat).
+@@ -411,6 +414,31 @@ class MooncakestoreConnector(RemoteConnector):
+                     f"Failed to determine NUMA mapping before Mooncake setup: {e}"
+                 )
+ 
++            if lmcache_config is not None and lmcache_config.get_extra_config_value(
++                "mooncake_ndr_read", False
++            ):
++                if config_file_path is None or self.config.protocol != "rdma":
++                    raise ValueError("NDR requires MOONCAKE_CONFIG_PATH and RDMA Store")
++                with open(config_file_path) as config_file:
++                    route = json.load(config_file)
++                mode = route.get("ascend_transfer", {}).get("mode")
++                if mode is None and "parameter_plane" in route:
++                    mode = "parameter_direct"
++                if mode != "parameter_direct":
++                    raise ValueError(
++                        "NDR requires ascend_transfer.mode=parameter_direct"
++                    )
++                capability = getattr(
++                    self.store, "get_ascend_transfer_capabilities", None
++                )
++                caps = capability() if capability is not None else {}
++                if (
++                    caps.get("parameter_direct") is not True
++                    or caps.get("nof") is not True
++                ):
++                    raise ValueError(
++                        "Mooncake build must enable parameter_direct and NoF"
++                    )
+             setup_mooncake_store(self.store, self.config)
+             logger.info("Mooncake store setup completed successfully")
+ 
+@@ -424,10 +452,24 @@ class MooncakestoreConnector(RemoteConnector):
+         self.loop = loop
+         self.local_cpu_backend = local_cpu_backend
+         self.registered_buffer_ptr = None
++        self._direct_lock = threading.RLock()
++        self._direct_regions: list[tuple[int, int]] = []
++        self._direct_bases: list[int] = []
++        self._direct_closed = False
+ 
+         # Initialize ReplicateConfig
+         self.replica_config = ReplicateConfig()
+         self.replica_config.replica_num = 1
++        if lmcache_config is not None and lmcache_config.get_extra_config_value(
++            "mooncake_ndr_read", False
++        ):
++            if not hasattr(self.replica_config, "nof_replica_num"):
++                raise ValueError("Mooncake NDR requires the NoF-enabled Mooncake build")
++            # Only the SSD pool backs the LMCache remote tier in NDR mode.
++            self.replica_config.replica_num = 0
++            self.replica_config.nof_replica_num = 1
++            if hasattr(self.replica_config, "replica_counts_explicit"):
++                self.replica_config.replica_counts_explicit = True
+ 
+         # Set preferred_segment based on configuration
+         if self.config.prefer_local_alloc:
+@@ -438,6 +480,72 @@ class MooncakestoreConnector(RemoteConnector):
+ 
+         logger.info("MooncakeConnector initialized successfully.")
+ 
++    def register_direct_buffers(self, regions: list[tuple[int, int]]) -> None:
++        """Register final device allocations; the caller retains their ownership.
++
++        Regions are (storage base address, storage bytes), not tensor numel.
++        On partial failure keep successful registrations owned by this connector
++        until close, so no DMA can outlive registered storage.
++        """
++        with self._direct_lock:
++            if self._direct_closed or self._direct_regions:
++                raise RuntimeError("Direct buffers are closed or already registered")
++            if self.save_chunk_meta:
++                raise ValueError(
++                    "Direct reads require extra_config.save_chunk_meta=false"
++                )
++            if not regions:
++                raise ValueError("No direct buffers were supplied")
++            for ptr, size in sorted(set(regions)):
++                if ptr <= 0 or size <= 0:
++                    raise ValueError("Invalid direct buffer range")
++                if self._direct_regions:
++                    previous_ptr, previous_size = self._direct_regions[-1]
++                    if ptr < previous_ptr + previous_size:
++                        raise ValueError("Direct buffer registrations overlap")
++                result = self.store.register_buffer(ptr, size)
++                if result != 0:
++                    raise RuntimeError(f"Mooncake register_buffer failed: {result}")
++                self._direct_regions.append((ptr, size))
++                self._direct_bases.append(ptr)
++
++    def batched_get_direct(
++        self,
++        keys: List[CacheEngineKey],
++        buffer_ptrs: list[list[int]],
++        buffer_sizes: list[list[int]],
++    ) -> list[int]:
++        """Synchronously read raw full chunks into registered scatter destinations.
++
++        No executor timeout is used: a cancelled Python future would not stop
++        native DMA into vLLM pages. The native call must drain all transfers
++        before returning, even on error. Native results are bytes read on
++        success and negative error codes on failure (not zero on success).
++        """
++        with self._direct_lock:
++            if self._direct_closed or not self._direct_regions:
++                raise RuntimeError("Direct buffers are not registered")
++            if len(keys) != len(buffer_ptrs) or len(keys) != len(buffer_sizes):
++                raise ValueError("Mismatched direct read batch lengths")
++            for pointers, sizes in zip(buffer_ptrs, buffer_sizes, strict=True):
++                if len(pointers) != len(sizes) or not pointers:
++                    raise ValueError("Invalid scatter destination")
++                if sum(sizes) != self.full_chunk_size_bytes:
++                    raise ValueError("Direct read size differs from the stored chunk")
++                for ptr, size in zip(pointers, sizes, strict=True):
++                    index = bisect_right(self._direct_bases, ptr) - 1
++                    if index < 0 or size <= 0:
++                        raise ValueError("Direct destination is outside registered HBM")
++                    base, capacity = self._direct_regions[index]
++                    if ptr + size > base + capacity:
++                        raise ValueError("Direct destination is outside registered HBM")
++            statuses = self.store.batch_get_into_multi_buffers(
++                [key.to_string() for key in keys], buffer_ptrs, buffer_sizes
++            )
++            if len(statuses) != len(keys):
++                raise RuntimeError("Mooncake returned an invalid direct result count")
++            return list(statuses)
++
+     def _register_cpu_buffer(self):
+         """Register CPU buffer for zero-copy operations."""
+         try:
+@@ -727,6 +835,19 @@ class MooncakestoreConnector(RemoteConnector):
+             buffer_ptrs.append(obj.data_ptr)
+             buffer_sizes.append(obj.get_size())
+ 
++        if self.local_cpu_backend.config.get_extra_config_value(
++            "mooncake_ndr_read", False
++        ):
++            await self._put_registered_cpu_buffers(
++                memory_objs,
++                self.store.batch_put_from,
++                key_strs,
++                buffer_ptrs,
++                buffer_sizes,
++                self.replica_config,
++            )
++            return
++
+         try:
+             await asyncio.wait_for(
+                 asyncio.to_thread(
+@@ -761,6 +882,19 @@ class MooncakestoreConnector(RemoteConnector):
+             buffer_ptr = memory_obj.data_ptr
+             buffer_size = memory_obj.get_size()
+ 
++            if self.local_cpu_backend.config.get_extra_config_value(
++                "mooncake_ndr_read", False
++            ):
++                await self._put_registered_cpu_buffers(
++                    [memory_obj],
++                    self.store.put_from,
++                    key_str,
++                    buffer_ptr,
++                    buffer_size,
++                    self.replica_config,
++                )
++                return
++
+             await asyncio.wait_for(
+                 asyncio.to_thread(
+                     self.store.put_from,
+@@ -783,6 +917,41 @@ class MooncakestoreConnector(RemoteConnector):
+             )
+             raise
+ 
++    async def _put_registered_cpu_buffers(
++        self, memory_objs: List[MemoryObj], put_fn: Any, *args: Any
++    ) -> None:
++        """Keep CPU objects alive until native put drains, even on cancellation.
++
++        NDR mode still submits writes from CPU on an executor. Only ownership
++        changes: a Python timeout must not recycle a source while native SSD I/O
++        is still reading it. Store close serializes with this worker as well.
++        """
++        for obj in memory_objs:
++            obj.ref_count_up()
++
++        def put_and_release() -> None:
++            try:
++                with self._direct_lock:
++                    if self._direct_closed:
++                        raise RuntimeError("Mooncake store is closing")
++                    result = put_fn(*args)
++                    codes = result if isinstance(result, (list, tuple)) else [result]
++                    if any(isinstance(code, int) and code < 0 for code in codes):
++                        raise RuntimeError(f"Mooncake CPU put failed: {result}")
++            finally:
++                for obj in memory_objs:
++                    obj.ref_count_down()
++
++        try:
++            future = asyncio.get_running_loop().run_in_executor(None, put_and_release)
++        except BaseException:
++            for obj in memory_objs:
++                obj.ref_count_down()
++            raise
++        # The executor owns the extra references; cancelling its waiter cannot
++        # cancel a queued/running write or release its source prematurely.
++        await asyncio.shield(future)
++
+     async def _put_with_metadata(self, key_str: str, memory_obj: MemoryObj):
+         """
+         Put using put_parts when metadata is stored remotely.
+@@ -822,9 +991,29 @@ class MooncakestoreConnector(RemoteConnector):
+     async def list(self) -> List[str]:
+         pass
+ 
+-    async def close(self):
+-        # Unregister buffer before closing the store
+-        self._unregister_cpu_buffer()
++    def close_direct_io(self) -> None:
++        """Drain and close Store before the engine frees CPU/HBM allocators.
+ 
+-        self.store.close()
++        This method is idempotent; RemoteBackend.close may call async close
++        again after the Ascend engine has explicitly closed direct I/O.
++        """
++        with self._direct_lock:
++            if self._direct_closed:
++                return
++            self._direct_closed = True
++            try:
++                for ptr, _ in reversed(self._direct_regions):
++                    result = self.store.unregister_buffer(ptr)
++                    if result != 0:
++                        logger.error(
++                            "Mooncake unregister direct buffer failed: %s", result
++                        )
++                self._unregister_cpu_buffer()
++            finally:
++                self.store.close()
++                self._direct_regions.clear()
++                self._direct_bases.clear()
+         logger.info("Closed the mooncake store connection")
++
++    async def close(self) -> None:
++        self.close_direct_io()
