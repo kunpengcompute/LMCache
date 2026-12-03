@@ -398,7 +398,7 @@ index 405780dd21422a6d02274b4d8c2543254cce8393..88d919677af6aedf14458dbb65dd15a6
      """
      Interface for remote connector
 diff --git a/lmcache/v1/storage_backend/connector/mooncakestore_connector.py b/lmcache/v1/storage_backend/connector/mooncakestore_connector.py
-index 2f78c9b53a60a9a7dfbfcf4f360586e44af5dfec..488e4b93952c71840ae20f9e953d9851276306cd 100644
+index 2f78c9b53a60a9a7dfbfcf4f360586e44af5dfec..7ddf130869add3d6904e06ef372c5e3160a2888a 100644
 --- a/lmcache/v1/storage_backend/connector/mooncakestore_connector.py
 +++ b/lmcache/v1/storage_backend/connector/mooncakestore_connector.py
 @@ -1,9 +1,12 @@
@@ -538,7 +538,7 @@ index 2f78c9b53a60a9a7dfbfcf4f360586e44af5dfec..488e4b93952c71840ae20f9e953d9851
  
          try:
              # Third Party
-@@ -411,32 +465,167 @@ class MooncakestoreConnector(RemoteConnector):
+@@ -411,32 +465,170 @@ class MooncakestoreConnector(RemoteConnector):
                      f"Failed to determine NUMA mapping before Mooncake setup: {e}"
                  )
  
@@ -550,6 +550,9 @@ index 2f78c9b53a60a9a7dfbfcf4f360586e44af5dfec..488e4b93952c71840ae20f9e953d9851
 +                    )
 +                with open(config_file_path, encoding="utf-8") as config_file:
 +                    route = json.load(config_file)
++                nof_replica_num = route.get("nof_replica_num", 1)
++                if type(nof_replica_num) is not int or nof_replica_num < 1:
++                    raise ValueError("nof_replica_num must be a positive integer")
 +                mode = route.get("ascend_transfer", {}).get("mode")
 +                if mode is None and "parameter_plane" in route:
 +                    mode = "parameter_direct"
@@ -619,7 +622,7 @@ index 2f78c9b53a60a9a7dfbfcf4f360586e44af5dfec..488e4b93952c71840ae20f9e953d9851
 +                    raise IrrecoverableException(message)
 +                raise ValueError(message)
 +            self.replica_config.replica_num = 0
-+            self.replica_config.nof_replica_num = 1
++            self.replica_config.nof_replica_num = nof_replica_num
 +            if hasattr(self.replica_config, "replica_counts_explicit"):
 +                self.replica_config.replica_counts_explicit = True
 +        elif self.config.prefer_local_alloc:
@@ -712,7 +715,7 @@ index 2f78c9b53a60a9a7dfbfcf4f360586e44af5dfec..488e4b93952c71840ae20f9e953d9851
  
      def _register_cpu_buffer(self):
          """Register CPU buffer for zero-copy operations."""
-@@ -447,12 +636,21 @@ class MooncakestoreConnector(RemoteConnector):
+@@ -447,12 +639,21 @@ class MooncakestoreConnector(RemoteConnector):
              ):
                  buffer = allocator.pin_allocator.buffer
                  self.registered_buffer_ptr = buffer.data_ptr()
@@ -735,7 +738,7 @@ index 2f78c9b53a60a9a7dfbfcf4f360586e44af5dfec..488e4b93952c71840ae20f9e953d9851
                      logger.warning(f"Buffer registration failed: error={result}")
                      self.registered_buffer_ptr = None
              else:
-@@ -460,6 +658,12 @@ class MooncakestoreConnector(RemoteConnector):
+@@ -460,6 +661,12 @@ class MooncakestoreConnector(RemoteConnector):
          except Exception as e:
              logger.error(f"Buffer registration error: {e}")
              self.registered_buffer_ptr = None
@@ -748,7 +751,7 @@ index 2f78c9b53a60a9a7dfbfcf4f360586e44af5dfec..488e4b93952c71840ae20f9e953d9851
  
      def _unregister_cpu_buffer(self):
          """Unregister CPU buffer."""
-@@ -481,17 +685,30 @@ class MooncakestoreConnector(RemoteConnector):
+@@ -481,17 +688,30 @@ class MooncakestoreConnector(RemoteConnector):
          return True
  
      async def exists(self, key: CacheEngineKey) -> bool:
@@ -783,7 +786,7 @@ index 2f78c9b53a60a9a7dfbfcf4f360586e44af5dfec..488e4b93952c71840ae20f9e953d9851
          """
          if not keys:
              return []
-@@ -513,12 +730,13 @@ class MooncakestoreConnector(RemoteConnector):
+@@ -513,12 +733,13 @@ class MooncakestoreConnector(RemoteConnector):
          keys: List[CacheEngineKey],
          pin: bool = False,
      ) -> int:
@@ -803,7 +806,7 @@ index 2f78c9b53a60a9a7dfbfcf4f360586e44af5dfec..488e4b93952c71840ae20f9e953d9851
  
      async def _batch_get_into(
          self, keys: List[CacheEngineKey]
-@@ -538,7 +756,7 @@ class MooncakestoreConnector(RemoteConnector):
+@@ -538,7 +759,7 @@ class MooncakestoreConnector(RemoteConnector):
  
          logger.debug(f"Using batch_get_into for {len(keys)} keys (zero-copy mode)")
  
@@ -812,7 +815,7 @@ index 2f78c9b53a60a9a7dfbfcf4f360586e44af5dfec..488e4b93952c71840ae20f9e953d9851
          memory_objs: list[Optional[MemoryObj]] = []
          valid_idx: list[int] = []
  
-@@ -547,11 +765,27 @@ class MooncakestoreConnector(RemoteConnector):
+@@ -547,11 +768,27 @@ class MooncakestoreConnector(RemoteConnector):
          buffer_sizes: list[int] = []
  
          for i, _ in enumerate(keys):
@@ -842,7 +845,7 @@ index 2f78c9b53a60a9a7dfbfcf4f360586e44af5dfec..488e4b93952c71840ae20f9e953d9851
                  valid_idx.append(i)
  
                  # Prepare the argument lists for the C++ call
-@@ -560,15 +794,30 @@ class MooncakestoreConnector(RemoteConnector):
+@@ -560,15 +797,30 @@ class MooncakestoreConnector(RemoteConnector):
                  buffer_sizes.append(obj.get_size())
  
          if not valid_idx:
@@ -876,7 +879,7 @@ index 2f78c9b53a60a9a7dfbfcf4f360586e44af5dfec..488e4b93952c71840ae20f9e953d9851
              logger.debug(f"batch_get_into returned: {bytes_read_list}")
  
              # Assemble the final result list
-@@ -591,8 +840,15 @@ class MooncakestoreConnector(RemoteConnector):
+@@ -591,8 +843,15 @@ class MooncakestoreConnector(RemoteConnector):
                      logger.error(f"Reshape failed for key {keys[i]}: {exc}")
                      memory_objs[i].ref_count_down()  # type: ignore
  
@@ -892,7 +895,7 @@ index 2f78c9b53a60a9a7dfbfcf4f360586e44af5dfec..488e4b93952c71840ae20f9e953d9851
          except Exception as exc:
              logger.error(f"batch_get_into threw exception: {str(exc)}")
              # Release any buffers we successfully allocated
-@@ -632,14 +888,9 @@ class MooncakestoreConnector(RemoteConnector):
+@@ -632,14 +891,9 @@ class MooncakestoreConnector(RemoteConnector):
          return results
  
      async def get(self, key: CacheEngineKey) -> Optional[MemoryObj]:
@@ -910,7 +913,7 @@ index 2f78c9b53a60a9a7dfbfcf4f360586e44af5dfec..488e4b93952c71840ae20f9e953d9851
  
      def _process_buffer_with_metadata(self, buffer: bytes) -> Optional[MemoryObj]:
          """
-@@ -727,6 +978,17 @@ class MooncakestoreConnector(RemoteConnector):
+@@ -727,6 +981,17 @@ class MooncakestoreConnector(RemoteConnector):
              buffer_ptrs.append(obj.data_ptr)
              buffer_sizes.append(obj.get_size())
  
@@ -928,7 +931,7 @@ index 2f78c9b53a60a9a7dfbfcf4f360586e44af5dfec..488e4b93952c71840ae20f9e953d9851
          try:
              await asyncio.wait_for(
                  asyncio.to_thread(
-@@ -761,6 +1023,17 @@ class MooncakestoreConnector(RemoteConnector):
+@@ -761,6 +1026,17 @@ class MooncakestoreConnector(RemoteConnector):
              buffer_ptr = memory_obj.data_ptr
              buffer_size = memory_obj.get_size()
  
@@ -946,7 +949,7 @@ index 2f78c9b53a60a9a7dfbfcf4f360586e44af5dfec..488e4b93952c71840ae20f9e953d9851
              await asyncio.wait_for(
                  asyncio.to_thread(
                      self.store.put_from,
-@@ -783,6 +1056,59 @@ class MooncakestoreConnector(RemoteConnector):
+@@ -783,6 +1059,59 @@ class MooncakestoreConnector(RemoteConnector):
              )
              raise
  
@@ -1006,7 +1009,7 @@ index 2f78c9b53a60a9a7dfbfcf4f360586e44af5dfec..488e4b93952c71840ae20f9e953d9851
      async def _put_with_metadata(self, key_str: str, memory_obj: MemoryObj):
          """
          Put using put_parts when metadata is stored remotely.
-@@ -822,9 +1148,78 @@ class MooncakestoreConnector(RemoteConnector):
+@@ -822,9 +1151,78 @@ class MooncakestoreConnector(RemoteConnector):
      async def list(self) -> List[str]:
          pass
  
@@ -1155,10 +1158,10 @@ index f62672274854094874bd43b4f1d40027dbea603d..2c5d4ff27f6f03e514ab0e2c4a53a1fb
                  decompressed_memory_objs.append(
 diff --git a/tests/v1/storage_backend/test_mooncakestore_nof.py b/tests/v1/storage_backend/test_mooncakestore_nof.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..60bf352bb87e1911cd9c80261659bdf5548a94e8
+index 0000000000000000000000000000000000000000..112512ac775e3d92ed4f508200f6057febcea3ee
 --- /dev/null
 +++ b/tests/v1/storage_backend/test_mooncakestore_nof.py
-@@ -0,0 +1,515 @@
+@@ -0,0 +1,543 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# Standard
 +from pathlib import Path
@@ -1222,6 +1225,7 @@ index 0000000000000000000000000000000000000000..60bf352bb87e1911cd9c80261659bdf5
 +        *,
 +        ndr: bool,
 +        nof: bool,
++        route_overrides: dict[str, Any] | None = None,
 +        **config_overrides: Any,
 +    ) -> Any:
 +        route = tmp_path / "mooncake.json"
@@ -1232,6 +1236,7 @@ index 0000000000000000000000000000000000000000..60bf352bb87e1911cd9c80261659bdf5
 +                    "global_segment_size": "0",
 +                    "local_buffer_size": "0",
 +                    "ascend_transfer": {"mode": mode},
++                    **(route_overrides or {}),
 +                }
 +            ),
 +            encoding="utf-8",
@@ -1257,6 +1262,32 @@ index 0000000000000000000000000000000000000000..60bf352bb87e1911cd9c80261659bdf5
 +        return connector.MooncakestoreConnector(loop, cpu, config), cpu
 +
 +    return make, store
++
++
++@pytest.mark.parametrize("ndr", [False, True])
++@pytest.mark.parametrize("count", [2, 3, 0, -1, True, "2", 1.5])
++def test_configured_nof_replicas(store_connector: Any, ndr: bool, count: Any) -> None:
++    make, _ = store_connector
++    mode = "parameter_direct" if ndr else "data_staging"
++
++    async def run() -> None:
++        kwargs = {
++            "ndr": ndr,
++            "nof": not ndr,
++            "route_overrides": {"nof_replica_num": count},
++        }
++        if type(count) is int and count > 0:
++            connection, _ = make(asyncio.get_running_loop(), mode, **kwargs)
++            config = connection.replica_config
++            assert (config.replica_num, config.nof_replica_num) == (0, count)
++            assert config.replica_counts_explicit
++            await connection.close()
++        else:
++            error = ValueError if ndr else IrrecoverableException
++            with pytest.raises(error, match="nof_replica_num"):
++                make(asyncio.get_running_loop(), mode, **kwargs)
++
++    asyncio.run(run())
 +
 +
 +@pytest.mark.parametrize(
@@ -1764,7 +1795,7 @@ index a563a8b24830fa677292fadcfb61339e302d9a92..0743e309df4479e46c56b38fadbd9a5b
          assert RemoteBackendHealthCheck(mock_backend).should_skip() is False
 diff --git a/tests/v1/test_zmq_offload_server.py b/tests/v1/test_zmq_offload_server.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..d72869a1a405484ed22a06eb96a459d145a01b5f
+index 0000000000000000000000000000000000000000..8df97865c57dccb42f57bef6192b04803604707f
 --- /dev/null
 +++ b/tests/v1/test_zmq_offload_server.py
 @@ -0,0 +1,63 @@
